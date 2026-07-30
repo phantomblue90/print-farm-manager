@@ -2,6 +2,21 @@
 
 ---
 
+## 2026-07-30: Bambu AMS-slot prints hang at heatbed stage: wrong ams_mapping array shape
+
+The very first print to reach the printer after the plate-detection fix below (an AMS-slot request, `ams_mapping: [-1,-1,-1,-1,2]`) hung on real X1C hardware exactly like the original AMS-mapping-table bug from earlier today: Joel reported "wait heatbed temperature" with the bed at 55 and nozzle at 220. Pulling the raw MQTT status directly (a one-off subscriber run inside the container, bypassing the app's own filtered logging) confirmed both temperatures had already reached target and `stg_cur` was `54`, which decodes to `waiting_for_heatbed_temperature`: the printer was genuinely stuck reporting that message despite already being at temperature, with no HMS code raised yet (`hms: []`, `print_error: 0`).
+
+This print was the first real-hardware exercise of the AMS-slot-requested branch of today's earlier `buildAmsPayload()` fix; the print that validated that fix used a plain external-spool job and never touched this branch. That branch sent a fixed five-element array, right-aligned with leading `-1` padding, based on the "Key Rules" table on OpenBambuAPI's `mqtt.md` community wiki page. That page contradicts itself: its own "How AMS Mapping Works" section describes array positions as color indices in the print file, which implies the array length should match the filament count, not a fixed five. Checking Bambu Studio's own open-source client (`src/slic3r/GUI/SelectMachine.cpp`) resolved the contradiction: it builds `ams_mapping` sized to `filament_presets.size()`, one entry per filament in the project, no padding. The five-element padded array does not match what the official slicer actually sends, and reproduced the hang.
+
+`buildAmsPayload()`'s AMS-requested branch now sends the mapping unpadded, exactly as supplied by the caller (already project-length: one entry per filament the operator mapped to an AMS slot), mirroring the H2-family branch, which already worked this way. The no-AMS branch (`use_ams: false, ams_mapping: ''`) is unchanged and remains hardware-validated from earlier today.
+
+### Changes
+- `server/drivers/bambu.js`: `buildAmsPayload()`, non-H2 (X1/P1/A1) AMS-requested branch now returns `requestedMapping` unpadded instead of a fixed five-element right-aligned array; removed the now-inapplicable five-filament cap.
+- `server/tests/bambu-driver.test.js`: updated AMS mapping assertions to the unpadded project-length shape.
+- `docs/multi-brand.md`: corrected the "Bambu `project_file` AMS mapping shape" section to describe the project-length array, with the Bambu Studio source citation and an explicit note on why the previous wiki-based description was wrong.
+
+Not yet re-validated by an actual successful AMS-slot print completing on Joel's X1C; the previous (wrong) five-element shape was live and hanging at the time of writing, and this fix has only been unit-tested against the corrected shape so far.
+
 ## 2026-07-30: Bambu multi-plate 3MF prints wrong/nonexistent plate path (HMS 0500-4003)
 
 Right after the AMS-mapping fix below went live, Joel's next print (a 3MF exported from Bambu Studio) failed within about 14 seconds of starting, before real printing began, with the printer's screen reporting "printing stopped because the printer was unable to parse the file. Please resend your print job" (HMS `0500-4003`). Copying the same file to the SD card and printing it from the printer's own screen worked without issue, which pointed at the MQTT `project_file` command again rather than the file content itself or the AMS-mapping fix (unrelated: this is a different HMS code, and the AMS fix's own validation print, a plain external-spool job, completed cleanly on real hardware in between).

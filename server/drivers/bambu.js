@@ -329,21 +329,18 @@ function buildAmsPayload(printer, requestedMapping) {
       return { use_ams: false, ams_mapping: '' };
     }
 
-    // X1/P1/A1 firmware uses a fixed five-entry lookup table. Per OpenBambuAPI,
-    // entries are right-aligned: real slot values fill from the end of the
-    // array, and unused leading positions are padded with -1.
-    if (requestedMapping.length > 5) {
-      throw new Error(
-        'Bambu X1/P1/A1 AMS mapping supports at most five project filament entries'
-      );
-    }
-
-    const amsMapping = [
-      ...Array(5 - requestedMapping.length).fill(-1),
-      ...requestedMapping,
-    ];
-
-    return { use_ams: true, ams_mapping: amsMapping };
+    // X1/P1/A1 firmware wants a project-length table: one entry per filament
+    // used in the sliced file (array position = filament index in the
+    // project), value = destination AMS tray id. Confirmed against Bambu
+    // Studio's own SelectMachine.cpp, which builds this array sized to
+    // filament_presets.size(), not a fixed length. A five-element array
+    // padded with leading -1 (as an earlier version of this function sent,
+    // based on a community wiki page whose own "Key Rules" table contradicts
+    // its own "How AMS Mapping Works" explanation on this point) reproduced
+    // the exact original symptom on real X1C hardware: bed and nozzle both
+    // reach target temperature but the printer hangs reporting
+    // waiting_for_heatbed_temperature (stg_cur 54) instead of proceeding.
+    return { use_ams: true, ams_mapping: requestedMapping };
   }
 
   // H2-family firmware uses a project-length table plus a parallel structured

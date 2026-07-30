@@ -313,7 +313,7 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
     expect(findPayload('project_file').url).toBe('ftp:///1234_part.3mf');
   });
 
-  test('X1C AMS slot 0: sends fixed five-entry legacy mapping, right-aligned', async () => {
+  test('X1C AMS slot 0: sends a single-entry project-length mapping', async () => {
     const printer = nextPrinter();
     bambu.getStatus(printer);
     mockPublish.mockClear();
@@ -322,21 +322,21 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
 
     const p = findPayload('project_file');
     expect(p.use_ams).toBe(true);
-    expect(p.ams_mapping).toEqual([-1, -1, -1, -1, 0]);
+    expect(p.ams_mapping).toEqual([0]);
     expect(p.ams_mapping2).toBeUndefined();
   });
 
-  test('X1C AMS slot 3 is right-aligned and padded', async () => {
+  test('X1C AMS slot 3 sends a single-entry project-length mapping', async () => {
     const printer = nextPrinter();
     bambu.getStatus(printer);
     mockPublish.mockClear();
 
     await bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: 3 });
 
-    expect(findPayload('project_file').ams_mapping).toEqual([-1, -1, -1, -1, 3]);
+    expect(findPayload('project_file').ams_mapping).toEqual([3]);
   });
 
-  test('multi-filament mapping supports multiple AMS units', async () => {
+  test('multi-filament mapping is unpadded, one entry per filament', async () => {
     const printer = nextPrinter();
     bambu.getStatus(printer);
     mockPublish.mockClear();
@@ -350,7 +350,7 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
 
     const p = findPayload('project_file');
     expect(p.use_ams).toBe(true);
-    expect(p.ams_mapping).toEqual([-1, -1, 0, 3, 6]);
+    expect(p.ams_mapping).toEqual([0, 3, 6]);
     expect(p.ams_mapping2).toBeUndefined();
   });
 
