@@ -2,6 +2,21 @@
 
 ---
 
+## 2026-07-30: Bambu multi-plate 3MF prints wrong/nonexistent plate path (HMS 0500-4003)
+
+Right after the AMS-mapping fix below went live, Joel's next print (a 3MF exported from Bambu Studio) failed within about 14 seconds of starting, before real printing began, with the printer's screen reporting "printing stopped because the printer was unable to parse the file. Please resend your print job" (HMS `0500-4003`). Copying the same file to the SD card and printing it from the printer's own screen worked without issue, which pointed at the MQTT `project_file` command again rather than the file content itself or the AMS-mapping fix (unrelated: this is a different HMS code, and the AMS fix's own validation print, a plain external-spool job, completed cleanly on real hardware in between).
+
+`uploadAndPrint()` hardcoded `param: "Metadata/plate_1.gcode"` in the `project_file` MQTT command for every print. Inspecting the failing 3MF directly (it is a ZIP container) showed why that broke here: it was exported from a multi-plate Bambu Studio project and carried plate thumbnails and configs for eighteen-plus plates, but the only `Metadata/plate_N.gcode` entry actually present in the archive was `plate_7.gcode`, confirmed by `Metadata/slice_info.config`'s `<metadata key="index" value="7"/>`. There was no `plate_1.gcode` in the file at all, so telling the printer to parse `Metadata/plate_1.gcode` sent it a path that does not exist in the archive. A single-plate export (like the gridfinity box that validated the AMS fix) happens to only ever contain `plate_1.gcode`, which is why this was not caught by that print.
+
+`uploadAndPrint()` now reads the 3MF's ZIP central directory directly to find whichever `Metadata/plate_N.gcode` entry is actually present and sends that as `param`, instead of assuming plate 1. Implemented without a new dependency: the central directory only needs to be scanned for filenames, not decompressed, so a small dependency-free ZIP-directory reader was added rather than pulling in a zip library for one lookup. A 3MF with no sliced plate entry, or with more than one (a multi-plate export where several plates were sliced), now throws a clear error instead of guessing.
+
+Verified against the two real files from this incident: the working gridfinity 3MF resolves to `Metadata/plate_1.gcode` (unchanged behavior) and the failing openGrid 3MF resolves to `Metadata/plate_7.gcode` (previously hardcoded to the wrong, nonexistent path). Unit-tested with synthetic 3MF fixtures for the single-plate, non-1-plate, zero-plate, and multi-plate cases; not yet re-validated by an actual successful print of the previously-failing file on Joel's X1C.
+
+### Changes
+- `server/drivers/bambu.js`: added `findSlicedPlatePath()`, a dependency-free ZIP central-directory reader that finds the `Metadata/plate_N.gcode` entry actually present in a 3MF; `uploadAndPrint()` now uses its result for the `project_file` command's `param` field instead of the hardcoded `Metadata/plate_1.gcode`, and throws before any FTP/MQTT activity if zero or multiple sliced plates are found.
+- `server/tests/bambu-driver.test.js`: added a fake-3MF (ZIP) fixture builder and tests covering plate 1, a non-1 plate, no sliced plate, and multiple sliced plates; existing `.3mf` upload tests now use real fixture files on disk since plate detection reads the file.
+- `docs/multi-brand.md`: new "Bambu `project_file` sliced plate detection" subsection.
+
 ## 2026-07-30: Bambu X1C AMS mapping table failure on plain external-spool prints (HMS 07FF-8012 / 0700-8012)
 
 Joel hit "failed to get AMS mapping table, please select Resume to retry" on a Bambu X1C for a single-filament external-spool print, both immediately (HMS `07FF-8012`) and again on retry (HMS `0700-8012`), with the printer stalling at the heatbed-preheat stage and progress frozen at 0 percent. The same `.3mf` file printed with no issue when copied to the SD card and started from the printer's own screen, which ruled out the gcode/project file and pointed at the MQTT `project_file` command our driver sends.

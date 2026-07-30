@@ -68,6 +68,12 @@ Per OpenBambuAPI's `mqtt.md`, the `project_file` MQTT command's AMS fields have 
 
 `server/drivers/bambu.js` `buildAmsPayload()` implements both shapes for non-H2 (X1/P1/A1) printers. H2-family firmware is unaffected: it always sends `use_ams: true` with a project-length `ams_mapping` plus the structured `ams_mapping2`.
 
+### Bambu `project_file` sliced plate detection
+
+A `.3mf` from a multi-plate Bambu Studio project can carry thumbnails and configs for many plates but only contains a `Metadata/plate_N.gcode` entry for the plate that was actually sliced, and `N` is not necessarily `1`. The `project_file` MQTT command's `param` field must point at whichever `plate_N.gcode` entry exists in the archive: a mismatched or nonexistent path leaves the printer unable to parse the file (HMS `0500-4003`, "unable to parse the file, please resend your print job"), which looks like a generic file/upload problem but is distinct from an actual FTPS upload failure and from the AMS-mapping-table failure above.
+
+`server/drivers/bambu.js` `findSlicedPlatePath()` reads the `.3mf`'s ZIP central directory (no decompression needed, just filenames) to find the real `Metadata/plate_N.gcode` entry before upload, and `uploadAndPrint()` uses that instead of a hardcoded `Metadata/plate_1.gcode`. A file with zero or more than one sliced plate throws a clear error before any FTP/MQTT activity, since the driver has no way to know which plate an operator intends in that case, the same way non-`.3mf` uploads are rejected up front.
+
 ---
 
 ## Connector Families

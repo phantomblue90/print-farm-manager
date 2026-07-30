@@ -26,6 +26,7 @@
 const mqtt     = require('mqtt');
 const ftp      = require('basic-ftp');
 const path     = require('path');
+const fs       = require('fs');
 
 // Map of printer.id → { client, latestPrint, connected }
 const connections = new Map();
@@ -371,6 +372,68 @@ function buildAmsPayload(printer, requestedMapping) {
   };
 }
 
+// Returns the Metadata/plate_N.gcode path that project_file's "param" field
+// must reference. A 3MF exported from a multi-plate Bambu Studio project
+// carries thumbnails/configs for every plate but only contains a plate_N.gcode
+// entry for the plate that was actually sliced (that N is not necessarily 1).
+// Hardcoding "Metadata/plate_1.gcode" sends the firmware a path that doesn't
+// exist in the archive whenever the sliced plate isn't plate 1, which the
+// printer reports as HMS 0500-4003 "unable to parse the file", not an upload
+// or AMS-mapping error. Reads the ZIP central directory directly (3MF is a
+// ZIP container) rather than adding a new dependency for this one lookup.
+function findSlicedPlatePath(threeMfPath) {
+  const buffer = fs.readFileSync(threeMfPath);
+
+  // End Of Central Directory record: signature 0x06054b50, minimum 22 bytes,
+  // optionally preceded by a comment of up to 65535 bytes.
+  const EOCD_SIGNATURE = 0x06054b50;
+  const minSearchOffset = Math.max(0, buffer.length - 22 - 65535);
+  let eocdOffset = -1;
+  for (let i = buffer.length - 22; i >= minSearchOffset; i--) {
+    if (buffer.readUInt32LE(i) === EOCD_SIGNATURE) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error(`Could not read 3MF archive structure in ${path.basename(threeMfPath)}`);
+  }
+
+  const entryCount = buffer.readUInt16LE(eocdOffset + 10);
+  const cdOffset    = buffer.readUInt32LE(eocdOffset + 16);
+
+  const CD_SIGNATURE = 0x02014b50;
+  const plateGcodePattern = /^Metadata\/plate_\d+\.gcode$/;
+  const matches = [];
+
+  let offset = cdOffset;
+  for (let i = 0; i < entryCount; i++) {
+    if (buffer.readUInt32LE(offset) !== CD_SIGNATURE) break;
+    const nameLength    = buffer.readUInt16LE(offset + 28);
+    const extraLength   = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const name = buffer.toString('utf8', offset + 46, offset + 46 + nameLength);
+
+    if (plateGcodePattern.test(name)) matches.push(name);
+
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+
+  if (matches.length === 0) {
+    throw new Error(
+      `3MF file ${path.basename(threeMfPath)} has no sliced plate gcode (no Metadata/plate_N.gcode entry)`
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `3MF file ${path.basename(threeMfPath)} has multiple sliced plates (${matches.join(', ')}), ` +
+      `export a single plate for farm printing`
+    );
+  }
+
+  return matches[0];
+}
+
 // Uploads the G-code file to the printer via FTPS, then triggers printing via MQTT.
 // gcodeFullPath must be a resolved absolute path that already exists on disk.
 // options.amsSlot accepts a legacy single slot, JSON-array string, or array.
@@ -396,6 +459,8 @@ async function uploadAndPrint(printer, gcodeFullPath, _filename, options = {}) {
       `Export from Bambu Studio or Orca Slicer instead of uploading a plain .gcode.`
     );
   }
+
+  const platePath = findSlicedPlatePath(gcodeFullPath);
 
   // ── FTPS upload ──────────────────────────────────────────────────────────
   // .3mf files go to the SD card root.
@@ -436,7 +501,7 @@ async function uploadAndPrint(printer, gcodeFullPath, _filename, options = {}) {
   const printPayload = {
     sequence_id:     '0',
     command:         'project_file',
-    param:           'Metadata/plate_1.gcode',
+    param:           platePath,
     subtask_name:    subtaskName,
     url:             `ftp:///${onPrinterFilename}`,
     md5:             '',
@@ -524,4 +589,7 @@ async function checkIfPrinting(printer) {
   return status === 'PRINTING' || status === 'PAUSED';
 }
 
-module.exports = { getStatus, uploadAndPrint, cancelJob, checkIfPrinting, getAmsSlots, deleteFile };
+module.exports = {
+  getStatus, uploadAndPrint, cancelJob, checkIfPrinting, getAmsSlots, deleteFile,
+  findSlicedPlatePath,
+};

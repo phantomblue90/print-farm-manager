@@ -7,9 +7,86 @@
 jest.mock('mqtt');
 jest.mock('basic-ftp');
 
+const fs   = require('fs');
 const mqtt = require('mqtt');
 const ftp  = require('basic-ftp');
 const bambu = require('../drivers/bambu');
+
+// ─── Fake 3MF fixtures ──────────────────────────────────────────────────────
+// findSlicedPlatePath() reads the real file at gcodeFullPath (3MF is a ZIP
+// container), so uploadAndPrint tests need actual files on disk, not just
+// path strings. Builds a minimal valid ZIP: local headers + central
+// directory + EOCD, entries stored empty (that's enough for the
+// central-directory scan, which never reads local file header data).
+function buildFake3mf(entryNames) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const name of entryNames) {
+    const nameBuf = Buffer.from(name, 'utf8');
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(0, 14);
+    local.writeUInt32LE(0, 18);
+    local.writeUInt32LE(0, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    localParts.push(local);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(0, 16);
+    central.writeUInt32LE(0, 20);
+    central.writeUInt32LE(0, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centralParts.push(central);
+
+    offset += local.length;
+  }
+
+  const localSection   = Buffer.concat(localParts);
+  const centralSection = Buffer.concat(centralParts);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entryNames.length, 8);
+  eocd.writeUInt16LE(entryNames.length, 10);
+  eocd.writeUInt32LE(centralSection.length, 12);
+  eocd.writeUInt32LE(localSection.length, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([localSection, centralSection, eocd]);
+}
+
+// Writes a fake 3MF to an exact path (tests assert against hardcoded paths
+// like '/tmp/1234_part.3mf', so the fixture path must match, not just exist).
+function writeFake3mf(filePath, entryNames = ['Metadata/plate_1.gcode']) {
+  fs.writeFileSync(filePath, buildFake3mf(entryNames));
+  return filePath;
+}
 
 // ─── Mock setup ───────────────────────────────────────────────────────────────
 
@@ -47,6 +124,10 @@ beforeEach(() => {
     close:      jest.fn(),
   };
   ftp.Client.mockImplementation(() => mockFtpClient);
+
+  // Standard single-plate fixtures shared by most uploadAndPrint tests.
+  writeFake3mf('/tmp/1234_part.3mf');
+  writeFake3mf('/tmp/1234_part.gcode.3mf');
 });
 
 afterEach(() => jest.clearAllMocks());
@@ -356,6 +437,63 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
     await expect(
       bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf')
     ).rejects.toThrow(/no serial number/);
+  });
+});
+
+// --- uploadAndPrint: sliced plate detection -----------------------------------
+// A 3MF exported from a multi-plate Bambu Studio project carries thumbnails
+// for every plate but only a plate_N.gcode entry for the plate actually
+// sliced. Sending the wrong (or a nonexistent) plate path leaves the printer
+// unable to parse the file (HMS 0500-4003), distinct from an upload failure.
+
+describe('uploadAndPrint: sliced plate detection (project_file param)', () => {
+  test('single-plate 3MF sliced as plate 1 sends Metadata/plate_1.gcode', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    mockPublish.mockClear();
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/plate_1.gcode']);
+
+    await bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 });
+
+    expect(findPayload('project_file').param).toBe('Metadata/plate_1.gcode');
+  });
+
+  test('multi-plate project sliced on plate 7 sends Metadata/plate_7.gcode', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    mockPublish.mockClear();
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/plate_7.gcode']);
+
+    await bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 });
+
+    expect(findPayload('project_file').param).toBe('Metadata/plate_7.gcode');
+  });
+
+  test('throws when the 3MF has no sliced plate gcode', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/model_settings.config']);
+
+    await expect(
+      bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 })
+    ).rejects.toThrow(/no sliced plate gcode/);
+    expect(mockFtpClient.uploadFrom).not.toHaveBeenCalled();
+  });
+
+  test('throws when the 3MF has multiple sliced plates', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/plate_1.gcode', 'Metadata/plate_2.gcode']);
+
+    await expect(
+      bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 })
+    ).rejects.toThrow(/multiple sliced plates/);
+    expect(mockFtpClient.uploadFrom).not.toHaveBeenCalled();
+  });
+
+  test('findSlicedPlatePath is exported for direct use', () => {
+    const filePath = writeFake3mf('/tmp/plate-detect-direct.3mf', ['Metadata/plate_3.gcode']);
+    expect(bambu.findSlicedPlatePath(filePath)).toBe('Metadata/plate_3.gcode');
   });
 });
 
