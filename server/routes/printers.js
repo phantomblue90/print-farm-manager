@@ -166,6 +166,10 @@ module.exports = (db) => {
     const newMaterial = 'loaded_material' in req.body ? (loaded_material || null) : printer.loaded_material;
     const newColor    = 'loaded_color'    in req.body ? (loaded_color    || null) : printer.loaded_color;
 
+    // The UI never receives the stored key, so a blank or missing api_key
+    // means "keep the current key", not "clear it".
+    const newApiKey = typeof api_key === 'string' && api_key.trim() ? api_key.trim() : null;
+
     // Compute effective new values for all tracked fields (COALESCE: body wins, else keep existing)
     const after = {
       name:            name          !== undefined ? name          : printer.name,
@@ -199,7 +203,7 @@ module.exports = (db) => {
             loaded_material = ?,
             loaded_color = ?
         WHERE id = ?
-      `).run(name, ip, api_key, serial_number, group_name, type, normalized, is_held, decommission_note ?? null,
+      `).run(name, ip, newApiKey, serial_number, group_name, type, normalized, is_held, decommission_note ?? null,
              newMaterial, newColor, req.params.id);
 
       // Best-effort convenience: a failure here must never turn an already-

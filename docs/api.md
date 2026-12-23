@@ -30,7 +30,7 @@ Returns all active printers (`is_active = 1`) ordered by name.
     "id": 1,
     "name": "MK4S_01",
     "ip": "192.168.1.100",
-    "api_key": "aK3jR7xQ2pLm9vN",
+    "has_api_key": true,
     "group_name": "MK4S Farm",
     "type": "prusa",
     "model": "mk4s",
@@ -44,6 +44,8 @@ Returns all active printers (`is_active = 1`) ordered by name.
   }
 ]
 ```
+
+No API response contains a printer's `api_key`. Every printer object carries `has_api_key` (`true` when a key is stored) instead. The exceptions are the backup export (`GET /api/backup`), which a restore needs, and the CSV import echo (`POST /api/printers/import`). See `server/redact-secrets.js`.
 
 `job_name`, `job_progress`, and `job_time_remaining` are non-null only while `status = "PRINTING"`, and are cleared to `null` when the printer leaves that state.
 
@@ -101,6 +103,8 @@ Returns `201` with the created printer object. Returns `409` if `name` already e
 ### `PUT /api/printers/:id`
 
 Partial update — only fields provided are changed (uses `COALESCE`). All fields from POST are accepted, plus `is_held` (`0` or `1`).
+
+A missing or blank `api_key` keeps the stored key. The response does not include the key.
 
 Returns `404` if not found, `409` on name conflict.
 

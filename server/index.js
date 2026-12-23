@@ -36,6 +36,8 @@ const app  = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
+// Never send printer API keys to the browser (see redact-secrets.js).
+app.use(require('./redact-secrets').redactApiKeysMiddleware);
 
 // API routes
 app.use('/api/printers',        printersRouter);
