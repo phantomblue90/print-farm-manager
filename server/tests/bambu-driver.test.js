@@ -94,11 +94,13 @@ let mockPublish;
 let mockSubscribe;
 let mockMqttClient;
 let messageHandler; // captured from client.on('message', handler)
+let mqttHandlers;   // all client.on(event) handlers, for close/error tests
 
 let mockFtpClient;
 
 beforeEach(() => {
   messageHandler = null;
+  mqttHandlers = {};
 
   mockPublish   = jest.fn();
   mockSubscribe = jest.fn();
@@ -107,12 +109,14 @@ beforeEach(() => {
     // Fire 'connect' synchronously so conn.connected = true immediately.
     // Capture 'message' handler for AMS state injection in tests.
     on: jest.fn((event, handler) => {
+      mqttHandlers[event] = handler;
       if (event === 'connect') handler();
       if (event === 'message') messageHandler = handler;
     }),
-    publish:   mockPublish,
-    subscribe: mockSubscribe,
-    end:       jest.fn(),
+    publish:    mockPublish,
+    subscribe:  mockSubscribe,
+    end:        jest.fn(),
+    reconnect:  jest.fn(),
   };
   mqtt.connect.mockReturnValue(mockMqttClient);
 
@@ -130,7 +134,11 @@ beforeEach(() => {
   writeFake3mf('/tmp/1234_part.gcode.3mf');
 });
 
-afterEach(() => jest.clearAllMocks());
+afterEach(() => {
+  jest.clearAllTimers();
+  jest.useRealTimers();
+  jest.clearAllMocks();
+});
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -541,5 +549,88 @@ describe('uploadAndPrint — non-.3mf rejection', () => {
     ).rejects.toThrow();
 
     expect(mockPublish).not.toHaveBeenCalled();
+  });
+});
+
+// ─── MQTT reliability (reconnect storm / status flap) ─────────────────────────
+// Live farm: Bambu_X1C_01 logged "[bambu] … reconnecting…" every ~8s for days
+// while mqtt.js retried with a fixed 5s period and getStatus() flipped OFFLINE
+// on every reconnect. We own backoff, rate-limit logs, and keep a fresh
+// non-FINISHED cache across a short drop.
+
+describe('MQTT connect options', () => {
+  test('disables mqtt auto-reconnect and sets a stable clientId', () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    const opts = mqtt.connect.mock.calls[0][1];
+    expect(opts.reconnectPeriod).toBe(0);
+    expect(opts.clientId).toBe(`pfm-${printer.id}`);
+    expect(opts.keepalive).toBe(60);
+  });
+
+  test('requests pushall without push_target on connect', () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    const pushall = mockPublish.mock.calls.find(c => {
+      try { return JSON.parse(c[1]).pushing?.command === 'pushall'; } catch { return false; }
+    });
+    expect(pushall).toBeTruthy();
+    expect(JSON.parse(pushall[1]).pushing.push_target).toBeUndefined();
+  });
+});
+
+describe('getStatus across a dropped MQTT socket', () => {
+  beforeEach(() => jest.useFakeTimers());
+
+  test('keeps a fresh IDLE cache during a short reconnect', async () => {
+    const printer = nextPrinter();
+    pushStatus(printer, { gcode_state: 'IDLE' });
+    mqttHandlers.close();
+    expect((await bambu.getStatus(printer)).status).toBe('IDLE');
+  });
+
+  test('does not serve a cached FINISH across a drop', async () => {
+    const printer = nextPrinter();
+    pushStatus(printer, { gcode_state: 'FINISH' });
+    mqttHandlers.close();
+    expect((await bambu.getStatus(printer)).status).toBe('OFFLINE');
+  });
+
+  test('reports OFFLINE when the last push is older than 90s', async () => {
+    jest.useFakeTimers();
+    const printer = nextPrinter();
+    pushStatus(printer, { gcode_state: 'IDLE' });
+    jest.advanceTimersByTime(90_001);
+    expect((await bambu.getStatus(printer)).status).toBe('OFFLINE');
+  });
+});
+
+describe('MQTT reconnect backoff', () => {
+  test('calls client.reconnect after 5s on the first close', () => {
+    jest.useFakeTimers();
+    mockMqttClient.on = jest.fn((event, handler) => {
+      mqttHandlers[event] = handler;
+      if (event === 'message') messageHandler = handler;
+    });
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    expect(mockMqttClient.reconnect).not.toHaveBeenCalled();
+    mqttHandlers.close();
+    jest.advanceTimersByTime(4999);
+    expect(mockMqttClient.reconnect).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(mockMqttClient.reconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('logs MQTT errors without requiring DEBUG_BAMBU', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    mqttHandlers.error(new Error('connack timeout'));
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(printer.name),
+      'connack timeout',
+    );
+    warn.mockRestore();
   });
 });

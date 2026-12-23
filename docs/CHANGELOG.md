@@ -2,6 +2,20 @@
 
 ---
 
+## 2026-11-01: Bambu MQTT reconnect storm
+
+Bambu_X1C_01 logged `[bambu] … reconnecting…` every ~8s for days (hundreds of Loki lines) because mqtt.js retried on a fixed 5s period, `getStatus()` flipped OFFLINE on every reconnect, and MQTT errors were DEBUG-only. The web UI stayed up; the printer flapped.
+
+Hardware status: validated on the X1C. This exact driver has run live on galaxy (container healthy, checked 2026-12-23), the printer stays connected, and an OrcaSlicer upload on 2026-12-21 reached it.
+
+### Changes
+- `server/drivers/bambu.js`: disable mqtt auto-reconnect (`reconnectPeriod: 0`); exponential backoff 5s→120s on socket close; stable `clientId` (`pfm-<id>`); keepalive 60s; bare `pushall` (no `push_target: 1`, which dropped the LAN session on some X1C firmware); rate-limit reconnect/error logs to once per 60s and always surface errors; serve a fresh non-FINISHED cache across a short drop so the 15s poller does not flap; report OFFLINE if the cache is older than 90s. FINISHED is never served across a dropped socket (no-double-credit).
+- `server/tests/bambu-driver.test.js`: 7 new tests covering connect options, pushall payload, cache-across-drop, stale cache, backoff, and error logging.
+- `docker-compose.yml`: `/api/health` healthcheck; json-file log rotation 10m×3.
+- `docs/driver-authoring.md`: reconnect-flap guidance matches the 90s cache + FINISHED exception.
+
+---
+
 ## 2026-07-30: Bambu AMS-slot prints hang at heatbed stage: wrong ams_mapping array shape
 
 The very first print to reach the printer after the plate-detection fix below (an AMS-slot request, `ams_mapping: [-1,-1,-1,-1,2]`) hung on real X1C hardware exactly like the original AMS-mapping-table bug from earlier today: Joel reported "wait heatbed temperature" with the bed at 55 and nozzle at 220. Pulling the raw MQTT status directly (a one-off subscriber run inside the container, bypassing the app's own filtered logging) confirmed both temperatures had already reached target and `stg_cur` was `54`, which decodes to `waiting_for_heatbed_temperature`: the printer was genuinely stuck reporting that message despite already being at temperature, with no HMS code raised yet (`hms: []`, `print_error: 0`).
