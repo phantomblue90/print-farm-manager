@@ -2,6 +2,50 @@
 
 ---
 
+## 2026-11-01: Bambu MQTT reconnect storm
+
+Bambu_X1C_01 logged `[bambu] … reconnecting…` every ~8s for days (hundreds of Loki lines) because mqtt.js retried on a fixed 5s period, `getStatus()` flipped OFFLINE on every reconnect, and MQTT errors were DEBUG-only. The web UI stayed up; the printer flapped.
+
+Hardware status: validated on the X1C. This exact driver has run live on galaxy (container healthy, checked 2026-12-23), the printer stays connected, and an OrcaSlicer upload on 2026-12-21 reached it.
+
+### Changes
+- `server/drivers/bambu.js`: disable mqtt auto-reconnect (`reconnectPeriod: 0`); exponential backoff 5s→120s on socket close; stable `clientId` (`pfm-<id>`); keepalive 60s; bare `pushall` (no `push_target: 1`, which dropped the LAN session on some X1C firmware); rate-limit reconnect/error logs to once per 60s and always surface errors; serve a fresh non-FINISHED cache across a short drop so the 15s poller does not flap; report OFFLINE if the cache is older than 90s. FINISHED is never served across a dropped socket (no-double-credit).
+- `server/tests/bambu-driver.test.js`: 7 new tests covering connect options, pushall payload, cache-across-drop, stale cache, backoff, and error logging.
+- `docker-compose.yml`: `/api/health` healthcheck; json-file log rotation 10m×3.
+- `docs/driver-authoring.md`: reconnect-flap guidance matches the 90s cache + FINISHED exception.
+
+---
+
+## 2026-07-30: Bambu AMS-slot prints hang at heatbed stage: wrong ams_mapping array shape
+
+The very first print to reach the printer after the plate-detection fix below (an AMS-slot request, `ams_mapping: [-1,-1,-1,-1,2]`) hung on real X1C hardware exactly like the original AMS-mapping-table bug from earlier today: Joel reported "wait heatbed temperature" with the bed at 55 and nozzle at 220. Pulling the raw MQTT status directly (a one-off subscriber run inside the container, bypassing the app's own filtered logging) confirmed both temperatures had already reached target and `stg_cur` was `54`, which decodes to `waiting_for_heatbed_temperature`: the printer was genuinely stuck reporting that message despite already being at temperature, with no HMS code raised yet (`hms: []`, `print_error: 0`).
+
+This print was the first real-hardware exercise of the AMS-slot-requested branch of today's earlier `buildAmsPayload()` fix; the print that validated that fix used a plain external-spool job and never touched this branch. That branch sent a fixed five-element array, right-aligned with leading `-1` padding, based on the "Key Rules" table on OpenBambuAPI's `mqtt.md` community wiki page. That page contradicts itself: its own "How AMS Mapping Works" section describes array positions as color indices in the print file, which implies the array length should match the filament count, not a fixed five. Checking Bambu Studio's own open-source client (`src/slic3r/GUI/SelectMachine.cpp`) resolved the contradiction: it builds `ams_mapping` sized to `filament_presets.size()`, one entry per filament in the project, no padding. The five-element padded array does not match what the official slicer actually sends, and reproduced the hang.
+
+`buildAmsPayload()`'s AMS-requested branch now sends the mapping unpadded, exactly as supplied by the caller (already project-length: one entry per filament the operator mapped to an AMS slot), mirroring the H2-family branch, which already worked this way. The no-AMS branch (`use_ams: false, ams_mapping: ''`) is unchanged and remains hardware-validated from earlier today.
+
+### Changes
+- `server/drivers/bambu.js`: `buildAmsPayload()`, non-H2 (X1/P1/A1) AMS-requested branch now returns `requestedMapping` unpadded instead of a fixed five-element right-aligned array; removed the now-inapplicable five-filament cap.
+- `server/tests/bambu-driver.test.js`: updated AMS mapping assertions to the unpadded project-length shape.
+- `docs/multi-brand.md`: corrected the "Bambu `project_file` AMS mapping shape" section to describe the project-length array, with the Bambu Studio source citation and an explicit note on why the previous wiki-based description was wrong.
+
+Not yet re-validated by an actual successful AMS-slot print completing on Joel's X1C; the previous (wrong) five-element shape was live and hanging at the time of writing, and this fix has only been unit-tested against the corrected shape so far.
+
+## 2026-07-30: Bambu multi-plate 3MF prints wrong/nonexistent plate path (HMS 0500-4003)
+
+Right after the AMS-mapping fix below went live, Joel's next print (a 3MF exported from Bambu Studio) failed within about 14 seconds of starting, before real printing began, with the printer's screen reporting "printing stopped because the printer was unable to parse the file. Please resend your print job" (HMS `0500-4003`). Copying the same file to the SD card and printing it from the printer's own screen worked without issue, which pointed at the MQTT `project_file` command again rather than the file content itself or the AMS-mapping fix (unrelated: this is a different HMS code, and the AMS fix's own validation print, a plain external-spool job, completed cleanly on real hardware in between).
+
+`uploadAndPrint()` hardcoded `param: "Metadata/plate_1.gcode"` in the `project_file` MQTT command for every print. Inspecting the failing 3MF directly (it is a ZIP container) showed why that broke here: it was exported from a multi-plate Bambu Studio project and carried plate thumbnails and configs for eighteen-plus plates, but the only `Metadata/plate_N.gcode` entry actually present in the archive was `plate_7.gcode`, confirmed by `Metadata/slice_info.config`'s `<metadata key="index" value="7"/>`. There was no `plate_1.gcode` in the file at all, so telling the printer to parse `Metadata/plate_1.gcode` sent it a path that does not exist in the archive. A single-plate export (like the gridfinity box that validated the AMS fix) happens to only ever contain `plate_1.gcode`, which is why this was not caught by that print.
+
+`uploadAndPrint()` now reads the 3MF's ZIP central directory directly to find whichever `Metadata/plate_N.gcode` entry is actually present and sends that as `param`, instead of assuming plate 1. Implemented without a new dependency: the central directory only needs to be scanned for filenames, not decompressed, so a small dependency-free ZIP-directory reader was added rather than pulling in a zip library for one lookup. A 3MF with no sliced plate entry, or with more than one (a multi-plate export where several plates were sliced), now throws a clear error instead of guessing.
+
+Verified against the two real files from this incident: the working gridfinity 3MF resolves to `Metadata/plate_1.gcode` (unchanged behavior) and the failing openGrid 3MF resolves to `Metadata/plate_7.gcode` (previously hardcoded to the wrong, nonexistent path). Unit-tested with synthetic 3MF fixtures for the single-plate, non-1-plate, zero-plate, and multi-plate cases; not yet re-validated by an actual successful print of the previously-failing file on Joel's X1C.
+
+### Changes
+- `server/drivers/bambu.js`: added `findSlicedPlatePath()`, a dependency-free ZIP central-directory reader that finds the `Metadata/plate_N.gcode` entry actually present in a 3MF; `uploadAndPrint()` now uses its result for the `project_file` command's `param` field instead of the hardcoded `Metadata/plate_1.gcode`, and throws before any FTP/MQTT activity if zero or multiple sliced plates are found.
+- `server/tests/bambu-driver.test.js`: added a fake-3MF (ZIP) fixture builder and tests covering plate 1, a non-1 plate, no sliced plate, and multiple sliced plates; existing `.3mf` upload tests now use real fixture files on disk since plate detection reads the file.
+- `docs/multi-brand.md`: new "Bambu `project_file` sliced plate detection" subsection.
+
 ## 2026-07-30: Bambu X1C AMS mapping table failure on plain external-spool prints (HMS 07FF-8012 / 0700-8012)
 
 Joel hit "failed to get AMS mapping table, please select Resume to retry" on a Bambu X1C for a single-filament external-spool print, both immediately (HMS `07FF-8012`) and again on retry (HMS `0700-8012`), with the printer stalling at the heatbed-preheat stage and progress frozen at 0 percent. The same `.3mf` file printed with no issue when copied to the SD card and started from the printer's own screen, which ruled out the gcode/project file and pointed at the MQTT `project_file` command our driver sends.

@@ -16,7 +16,11 @@
 //   Bambu pushes status to device/{serial}/report continuously — there is no
 //   request/response polling. We subscribe once and cache the latest payload.
 //   getStatus() returns from cache instantly. OFFLINE is returned until the
-//   first status message arrives after connect.
+//   first status message arrives, and again if the cache is older than
+//   STATUS_STALE_MS. A dropped socket may keep serving a fresh IDLE/PRINTING
+//   cache so the poller does not flap; FINISHED is never served across a
+//   drop (avoids double-credit). MQTT auto-reconnect is disabled; we back
+//   off ourselves so a powered-off printer is not hammered every 5s.
 //
 // Bambu sends partial status updates, not full state each time.
 // We merge each incoming update into conn.latestPrint so no fields are lost.
@@ -26,9 +30,25 @@
 const mqtt     = require('mqtt');
 const ftp      = require('basic-ftp');
 const path     = require('path');
+const fs       = require('fs');
 
-// Map of printer.id → { client, latestPrint, connected }
+// Map of printer.id → { client, latestPrint, connected, lastMessageAt, … }
 const connections = new Map();
+
+// mqtt.js reconnectPeriod is a fixed interval (a function is treated as NaN).
+// A 5s retry floods Loki and the printer when the X1C is off or kicking us.
+const BACKOFF_MIN_MS     = 5_000;
+const BACKOFF_MAX_MS     = 120_000;
+const RECONNECT_LOG_MS   = 60_000;
+const STATUS_STALE_MS    = 90_000;
+
+function nextBackoffMs(attempts) {
+  return Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * (2 ** Math.min(attempts, 5)));
+}
+
+function hasFreshStatus(conn) {
+  return !!(conn.latestPrint && (Date.now() - conn.lastMessageAt) < STATUS_STALE_MS);
+}
 
 // ─── Connection management ────────────────────────────────────────────────────
 
@@ -41,21 +61,57 @@ function getOrCreateConnection(printer) {
   }
 
   const serial = printer.serial_number;
-  const conn   = { client: null, latestPrint: null, connected: false };
+  const conn   = {
+    client: null,
+    latestPrint: null,
+    connected: false,
+    lastMessageAt: 0,
+    lastReconnectLogAt: 0,
+    lastErrorLogAt: 0,
+    reconnectAttempts: 0,
+    reconnectTimer: null,
+    stopping: false,
+  };
   connections.set(printer.id, conn);
 
   const client = mqtt.connect(`mqtts://${printer.ip}:8883`, {
-    username:          'bblp',
-    password:          printer.api_key, // access code from printer WiFi settings
+    username:           'bblp',
+    password:           printer.api_key, // access code from printer WiFi settings
+    clientId:           `pfm-${printer.id}`,
     rejectUnauthorized: false,          // Bambu uses a self-signed TLS certificate — intentional
-    reconnectPeriod:   5000,
-    connectTimeout:    10000,
+    keepalive:          60,
+    reconnectPeriod:    0,              // we back off on 'close' ourselves
+    connectTimeout:     10000,
   });
 
   conn.client = client;
 
+  function clearReconnectTimer() {
+    if (conn.reconnectTimer) {
+      clearTimeout(conn.reconnectTimer);
+      conn.reconnectTimer = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (conn.stopping || conn.reconnectTimer) return;
+    const delay = nextBackoffMs(conn.reconnectAttempts);
+    conn.reconnectAttempts += 1;
+    const now = Date.now();
+    if (now - conn.lastReconnectLogAt >= RECONNECT_LOG_MS) {
+      conn.lastReconnectLogAt = now;
+      console.log(`[bambu] ${printer.name} reconnecting in ${delay}ms…`);
+    }
+    conn.reconnectTimer = setTimeout(() => {
+      conn.reconnectTimer = null;
+      try { client.reconnect(); } catch (_) {}
+    }, delay);
+  }
+
   client.on('connect', () => {
     conn.connected = true;
+    conn.reconnectAttempts = 0;
+    clearReconnectTimer();
 
     // Subscribe to the printer's status push topic
     client.subscribe(`device/${serial}/report`, (err) => {
@@ -64,8 +120,11 @@ function getOrCreateConnection(printer) {
 
     // Request an immediate full status dump so the cache is populated right away
     // rather than waiting for the next natural push interval.
+    // push_target: 1 is omitted: ha-bambulab / OpenBambuAPI send bare pushall,
+    // and push_target has been observed to drop the LAN MQTT session on some
+    // X1C firmware revisions (reconnect storm).
     client.publish(`device/${serial}/request`, JSON.stringify({
-      pushing: { sequence_id: '0', command: 'pushall', push_target: 1 },
+      pushing: { sequence_id: '0', command: 'pushall' },
     }));
 
     console.log(`[bambu] Connected to ${printer.name} (${printer.ip})`);
@@ -80,6 +139,7 @@ function getOrCreateConnection(printer) {
         const update = data.print;
         const previous = conn.latestPrint || {};
         conn.latestPrint = { ...previous, ...update };
+        conn.lastMessageAt = Date.now();
 
         // Surface command acknowledgements and meaningful state transitions.
         // Without this, the scheduler only sees FAILED/PAUSE and hides the
@@ -116,9 +176,9 @@ function getOrCreateConnection(printer) {
       }
     }
   });
-  client.on('reconnect', () => {
+  client.on('close', () => {
     conn.connected = false;
-    console.log(`[bambu] ${printer.name} reconnecting…`);
+    scheduleReconnect();
   });
 
   client.on('offline', () => {
@@ -127,7 +187,9 @@ function getOrCreateConnection(printer) {
 
   client.on('error', (err) => {
     conn.connected = false;
-    if (process.env.DEBUG_BAMBU) {
+    const now = Date.now();
+    if (now - conn.lastErrorLogAt >= RECONNECT_LOG_MS) {
+      conn.lastErrorLogAt = now;
       console.warn(`[bambu] ${printer.name} error:`, err?.message || err);
     }
   });
@@ -138,6 +200,11 @@ function getOrCreateConnection(printer) {
 function dropConnection(printerId) {
   const conn = connections.get(printerId);
   if (conn) {
+    conn.stopping = true;
+    if (conn.reconnectTimer) {
+      clearTimeout(conn.reconnectTimer);
+      conn.reconnectTimer = null;
+    }
     try { conn.client?.end(true); } catch (_) {}
     connections.delete(printerId);
   }
@@ -193,9 +260,16 @@ async function getStatus(printer) {
 
   const conn = getOrCreateConnection(printer);
 
-  if (!conn.connected || !conn.latestPrint) {
-    // Not yet connected or no status received — report OFFLINE, connection is
-    // retrying in the background via reconnectPeriod.
+  if (!hasFreshStatus(conn)) {
+    // No status yet, or the last push is older than STATUS_STALE_MS.
+    // Connection retries in the background with exponential backoff.
+    return { status: 'OFFLINE', progress: null, timeRemaining: null, currentFile: null };
+  }
+
+  // Never echo a cached FINISH across a dropped socket; that is how
+  // FINISHED → OFFLINE → FINISHED double-credits a job. Other states may
+  // ride a short blip so the 15s poller does not flap.
+  if (!conn.connected && mapStatus(conn.latestPrint.gcode_state) === 'FINISHED') {
     return { status: 'OFFLINE', progress: null, timeRemaining: null, currentFile: null };
   }
 
@@ -328,21 +402,18 @@ function buildAmsPayload(printer, requestedMapping) {
       return { use_ams: false, ams_mapping: '' };
     }
 
-    // X1/P1/A1 firmware uses a fixed five-entry lookup table. Per OpenBambuAPI,
-    // entries are right-aligned: real slot values fill from the end of the
-    // array, and unused leading positions are padded with -1.
-    if (requestedMapping.length > 5) {
-      throw new Error(
-        'Bambu X1/P1/A1 AMS mapping supports at most five project filament entries'
-      );
-    }
-
-    const amsMapping = [
-      ...Array(5 - requestedMapping.length).fill(-1),
-      ...requestedMapping,
-    ];
-
-    return { use_ams: true, ams_mapping: amsMapping };
+    // X1/P1/A1 firmware wants a project-length table: one entry per filament
+    // used in the sliced file (array position = filament index in the
+    // project), value = destination AMS tray id. Confirmed against Bambu
+    // Studio's own SelectMachine.cpp, which builds this array sized to
+    // filament_presets.size(), not a fixed length. A five-element array
+    // padded with leading -1 (as an earlier version of this function sent,
+    // based on a community wiki page whose own "Key Rules" table contradicts
+    // its own "How AMS Mapping Works" explanation on this point) reproduced
+    // the exact original symptom on real X1C hardware: bed and nozzle both
+    // reach target temperature but the printer hangs reporting
+    // waiting_for_heatbed_temperature (stg_cur 54) instead of proceeding.
+    return { use_ams: true, ams_mapping: requestedMapping };
   }
 
   // H2-family firmware uses a project-length table plus a parallel structured
@@ -371,6 +442,68 @@ function buildAmsPayload(printer, requestedMapping) {
   };
 }
 
+// Returns the Metadata/plate_N.gcode path that project_file's "param" field
+// must reference. A 3MF exported from a multi-plate Bambu Studio project
+// carries thumbnails/configs for every plate but only contains a plate_N.gcode
+// entry for the plate that was actually sliced (that N is not necessarily 1).
+// Hardcoding "Metadata/plate_1.gcode" sends the firmware a path that doesn't
+// exist in the archive whenever the sliced plate isn't plate 1, which the
+// printer reports as HMS 0500-4003 "unable to parse the file", not an upload
+// or AMS-mapping error. Reads the ZIP central directory directly (3MF is a
+// ZIP container) rather than adding a new dependency for this one lookup.
+function findSlicedPlatePath(threeMfPath) {
+  const buffer = fs.readFileSync(threeMfPath);
+
+  // End Of Central Directory record: signature 0x06054b50, minimum 22 bytes,
+  // optionally preceded by a comment of up to 65535 bytes.
+  const EOCD_SIGNATURE = 0x06054b50;
+  const minSearchOffset = Math.max(0, buffer.length - 22 - 65535);
+  let eocdOffset = -1;
+  for (let i = buffer.length - 22; i >= minSearchOffset; i--) {
+    if (buffer.readUInt32LE(i) === EOCD_SIGNATURE) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error(`Could not read 3MF archive structure in ${path.basename(threeMfPath)}`);
+  }
+
+  const entryCount = buffer.readUInt16LE(eocdOffset + 10);
+  const cdOffset    = buffer.readUInt32LE(eocdOffset + 16);
+
+  const CD_SIGNATURE = 0x02014b50;
+  const plateGcodePattern = /^Metadata\/plate_\d+\.gcode$/;
+  const matches = [];
+
+  let offset = cdOffset;
+  for (let i = 0; i < entryCount; i++) {
+    if (buffer.readUInt32LE(offset) !== CD_SIGNATURE) break;
+    const nameLength    = buffer.readUInt16LE(offset + 28);
+    const extraLength   = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const name = buffer.toString('utf8', offset + 46, offset + 46 + nameLength);
+
+    if (plateGcodePattern.test(name)) matches.push(name);
+
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+
+  if (matches.length === 0) {
+    throw new Error(
+      `3MF file ${path.basename(threeMfPath)} has no sliced plate gcode (no Metadata/plate_N.gcode entry)`
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `3MF file ${path.basename(threeMfPath)} has multiple sliced plates (${matches.join(', ')}), ` +
+      `export a single plate for farm printing`
+    );
+  }
+
+  return matches[0];
+}
+
 // Uploads the G-code file to the printer via FTPS, then triggers printing via MQTT.
 // gcodeFullPath must be a resolved absolute path that already exists on disk.
 // options.amsSlot accepts a legacy single slot, JSON-array string, or array.
@@ -396,6 +529,8 @@ async function uploadAndPrint(printer, gcodeFullPath, _filename, options = {}) {
       `Export from Bambu Studio or Orca Slicer instead of uploading a plain .gcode.`
     );
   }
+
+  const platePath = findSlicedPlatePath(gcodeFullPath);
 
   // ── FTPS upload ──────────────────────────────────────────────────────────
   // .3mf files go to the SD card root.
@@ -436,7 +571,7 @@ async function uploadAndPrint(printer, gcodeFullPath, _filename, options = {}) {
   const printPayload = {
     sequence_id:     '0',
     command:         'project_file',
-    param:           'Metadata/plate_1.gcode',
+    param:           platePath,
     subtask_name:    subtaskName,
     url:             `ftp:///${onPrinterFilename}`,
     md5:             '',
@@ -524,4 +659,7 @@ async function checkIfPrinting(printer) {
   return status === 'PRINTING' || status === 'PAUSED';
 }
 
-module.exports = { getStatus, uploadAndPrint, cancelJob, checkIfPrinting, getAmsSlots, deleteFile };
+module.exports = {
+  getStatus, uploadAndPrint, cancelJob, checkIfPrinting, getAmsSlots, deleteFile,
+  findSlicedPlatePath,
+};

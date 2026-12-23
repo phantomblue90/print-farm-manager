@@ -7,9 +7,86 @@
 jest.mock('mqtt');
 jest.mock('basic-ftp');
 
+const fs   = require('fs');
 const mqtt = require('mqtt');
 const ftp  = require('basic-ftp');
 const bambu = require('../drivers/bambu');
+
+// ─── Fake 3MF fixtures ──────────────────────────────────────────────────────
+// findSlicedPlatePath() reads the real file at gcodeFullPath (3MF is a ZIP
+// container), so uploadAndPrint tests need actual files on disk, not just
+// path strings. Builds a minimal valid ZIP: local headers + central
+// directory + EOCD, entries stored empty (that's enough for the
+// central-directory scan, which never reads local file header data).
+function buildFake3mf(entryNames) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const name of entryNames) {
+    const nameBuf = Buffer.from(name, 'utf8');
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(0, 14);
+    local.writeUInt32LE(0, 18);
+    local.writeUInt32LE(0, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    localParts.push(local);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(0, 16);
+    central.writeUInt32LE(0, 20);
+    central.writeUInt32LE(0, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centralParts.push(central);
+
+    offset += local.length;
+  }
+
+  const localSection   = Buffer.concat(localParts);
+  const centralSection = Buffer.concat(centralParts);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entryNames.length, 8);
+  eocd.writeUInt16LE(entryNames.length, 10);
+  eocd.writeUInt32LE(centralSection.length, 12);
+  eocd.writeUInt32LE(localSection.length, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([localSection, centralSection, eocd]);
+}
+
+// Writes a fake 3MF to an exact path (tests assert against hardcoded paths
+// like '/tmp/1234_part.3mf', so the fixture path must match, not just exist).
+function writeFake3mf(filePath, entryNames = ['Metadata/plate_1.gcode']) {
+  fs.writeFileSync(filePath, buildFake3mf(entryNames));
+  return filePath;
+}
 
 // ─── Mock setup ───────────────────────────────────────────────────────────────
 
@@ -17,11 +94,13 @@ let mockPublish;
 let mockSubscribe;
 let mockMqttClient;
 let messageHandler; // captured from client.on('message', handler)
+let mqttHandlers;   // all client.on(event) handlers, for close/error tests
 
 let mockFtpClient;
 
 beforeEach(() => {
   messageHandler = null;
+  mqttHandlers = {};
 
   mockPublish   = jest.fn();
   mockSubscribe = jest.fn();
@@ -30,12 +109,14 @@ beforeEach(() => {
     // Fire 'connect' synchronously so conn.connected = true immediately.
     // Capture 'message' handler for AMS state injection in tests.
     on: jest.fn((event, handler) => {
+      mqttHandlers[event] = handler;
       if (event === 'connect') handler();
       if (event === 'message') messageHandler = handler;
     }),
-    publish:   mockPublish,
-    subscribe: mockSubscribe,
-    end:       jest.fn(),
+    publish:    mockPublish,
+    subscribe:  mockSubscribe,
+    end:        jest.fn(),
+    reconnect:  jest.fn(),
   };
   mqtt.connect.mockReturnValue(mockMqttClient);
 
@@ -47,9 +128,17 @@ beforeEach(() => {
     close:      jest.fn(),
   };
   ftp.Client.mockImplementation(() => mockFtpClient);
+
+  // Standard single-plate fixtures shared by most uploadAndPrint tests.
+  writeFake3mf('/tmp/1234_part.3mf');
+  writeFake3mf('/tmp/1234_part.gcode.3mf');
 });
 
-afterEach(() => jest.clearAllMocks());
+afterEach(() => {
+  jest.clearAllTimers();
+  jest.useRealTimers();
+  jest.clearAllMocks();
+});
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -232,7 +321,7 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
     expect(findPayload('project_file').url).toBe('ftp:///1234_part.3mf');
   });
 
-  test('X1C AMS slot 0: sends fixed five-entry legacy mapping, right-aligned', async () => {
+  test('X1C AMS slot 0: sends a single-entry project-length mapping', async () => {
     const printer = nextPrinter();
     bambu.getStatus(printer);
     mockPublish.mockClear();
@@ -241,21 +330,21 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
 
     const p = findPayload('project_file');
     expect(p.use_ams).toBe(true);
-    expect(p.ams_mapping).toEqual([-1, -1, -1, -1, 0]);
+    expect(p.ams_mapping).toEqual([0]);
     expect(p.ams_mapping2).toBeUndefined();
   });
 
-  test('X1C AMS slot 3 is right-aligned and padded', async () => {
+  test('X1C AMS slot 3 sends a single-entry project-length mapping', async () => {
     const printer = nextPrinter();
     bambu.getStatus(printer);
     mockPublish.mockClear();
 
     await bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: 3 });
 
-    expect(findPayload('project_file').ams_mapping).toEqual([-1, -1, -1, -1, 3]);
+    expect(findPayload('project_file').ams_mapping).toEqual([3]);
   });
 
-  test('multi-filament mapping supports multiple AMS units', async () => {
+  test('multi-filament mapping is unpadded, one entry per filament', async () => {
     const printer = nextPrinter();
     bambu.getStatus(printer);
     mockPublish.mockClear();
@@ -269,7 +358,7 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
 
     const p = findPayload('project_file');
     expect(p.use_ams).toBe(true);
-    expect(p.ams_mapping).toEqual([-1, -1, 0, 3, 6]);
+    expect(p.ams_mapping).toEqual([0, 3, 6]);
     expect(p.ams_mapping2).toBeUndefined();
   });
 
@@ -359,6 +448,63 @@ describe('uploadAndPrint — .3mf (project_file)', () => {
   });
 });
 
+// --- uploadAndPrint: sliced plate detection -----------------------------------
+// A 3MF exported from a multi-plate Bambu Studio project carries thumbnails
+// for every plate but only a plate_N.gcode entry for the plate actually
+// sliced. Sending the wrong (or a nonexistent) plate path leaves the printer
+// unable to parse the file (HMS 0500-4003), distinct from an upload failure.
+
+describe('uploadAndPrint: sliced plate detection (project_file param)', () => {
+  test('single-plate 3MF sliced as plate 1 sends Metadata/plate_1.gcode', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    mockPublish.mockClear();
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/plate_1.gcode']);
+
+    await bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 });
+
+    expect(findPayload('project_file').param).toBe('Metadata/plate_1.gcode');
+  });
+
+  test('multi-plate project sliced on plate 7 sends Metadata/plate_7.gcode', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    mockPublish.mockClear();
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/plate_7.gcode']);
+
+    await bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 });
+
+    expect(findPayload('project_file').param).toBe('Metadata/plate_7.gcode');
+  });
+
+  test('throws when the 3MF has no sliced plate gcode', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/model_settings.config']);
+
+    await expect(
+      bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 })
+    ).rejects.toThrow(/no sliced plate gcode/);
+    expect(mockFtpClient.uploadFrom).not.toHaveBeenCalled();
+  });
+
+  test('throws when the 3MF has multiple sliced plates', async () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    writeFake3mf('/tmp/1234_part.3mf', ['Metadata/plate_1.gcode', 'Metadata/plate_2.gcode']);
+
+    await expect(
+      bambu.uploadAndPrint(printer, '/tmp/1234_part.3mf', 'part.3mf', { amsSlot: -1 })
+    ).rejects.toThrow(/multiple sliced plates/);
+    expect(mockFtpClient.uploadFrom).not.toHaveBeenCalled();
+  });
+
+  test('findSlicedPlatePath is exported for direct use', () => {
+    const filePath = writeFake3mf('/tmp/plate-detect-direct.3mf', ['Metadata/plate_3.gcode']);
+    expect(bambu.findSlicedPlatePath(filePath)).toBe('Metadata/plate_3.gcode');
+  });
+});
+
 // ─── uploadAndPrint — non-.3mf rejection ─────────────────────────────────────
 // Bambu printers only accept .3mf files (project_file command). Plain .gcode
 // and .bgcode uploads are rejected before any FTP/MQTT activity.
@@ -403,5 +549,88 @@ describe('uploadAndPrint — non-.3mf rejection', () => {
     ).rejects.toThrow();
 
     expect(mockPublish).not.toHaveBeenCalled();
+  });
+});
+
+// ─── MQTT reliability (reconnect storm / status flap) ─────────────────────────
+// Live farm: Bambu_X1C_01 logged "[bambu] … reconnecting…" every ~8s for days
+// while mqtt.js retried with a fixed 5s period and getStatus() flipped OFFLINE
+// on every reconnect. We own backoff, rate-limit logs, and keep a fresh
+// non-FINISHED cache across a short drop.
+
+describe('MQTT connect options', () => {
+  test('disables mqtt auto-reconnect and sets a stable clientId', () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    const opts = mqtt.connect.mock.calls[0][1];
+    expect(opts.reconnectPeriod).toBe(0);
+    expect(opts.clientId).toBe(`pfm-${printer.id}`);
+    expect(opts.keepalive).toBe(60);
+  });
+
+  test('requests pushall without push_target on connect', () => {
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    const pushall = mockPublish.mock.calls.find(c => {
+      try { return JSON.parse(c[1]).pushing?.command === 'pushall'; } catch { return false; }
+    });
+    expect(pushall).toBeTruthy();
+    expect(JSON.parse(pushall[1]).pushing.push_target).toBeUndefined();
+  });
+});
+
+describe('getStatus across a dropped MQTT socket', () => {
+  beforeEach(() => jest.useFakeTimers());
+
+  test('keeps a fresh IDLE cache during a short reconnect', async () => {
+    const printer = nextPrinter();
+    pushStatus(printer, { gcode_state: 'IDLE' });
+    mqttHandlers.close();
+    expect((await bambu.getStatus(printer)).status).toBe('IDLE');
+  });
+
+  test('does not serve a cached FINISH across a drop', async () => {
+    const printer = nextPrinter();
+    pushStatus(printer, { gcode_state: 'FINISH' });
+    mqttHandlers.close();
+    expect((await bambu.getStatus(printer)).status).toBe('OFFLINE');
+  });
+
+  test('reports OFFLINE when the last push is older than 90s', async () => {
+    jest.useFakeTimers();
+    const printer = nextPrinter();
+    pushStatus(printer, { gcode_state: 'IDLE' });
+    jest.advanceTimersByTime(90_001);
+    expect((await bambu.getStatus(printer)).status).toBe('OFFLINE');
+  });
+});
+
+describe('MQTT reconnect backoff', () => {
+  test('calls client.reconnect after 5s on the first close', () => {
+    jest.useFakeTimers();
+    mockMqttClient.on = jest.fn((event, handler) => {
+      mqttHandlers[event] = handler;
+      if (event === 'message') messageHandler = handler;
+    });
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    expect(mockMqttClient.reconnect).not.toHaveBeenCalled();
+    mqttHandlers.close();
+    jest.advanceTimersByTime(4999);
+    expect(mockMqttClient.reconnect).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(mockMqttClient.reconnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('logs MQTT errors without requiring DEBUG_BAMBU', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const printer = nextPrinter();
+    bambu.getStatus(printer);
+    mqttHandlers.error(new Error('connack timeout'));
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(printer.name),
+      'connack timeout',
+    );
+    warn.mockRestore();
   });
 });

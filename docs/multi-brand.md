@@ -61,12 +61,20 @@ Reference: ha-bambulab `pybambu/models.py` cancel handling. Without this, a Bamb
 
 ### Bambu `project_file` AMS mapping shape
 
-Per OpenBambuAPI's `mqtt.md`, the `project_file` MQTT command's AMS fields have two distinct shapes on X1/P1/A1 firmware:
+The `project_file` MQTT command's AMS fields have two distinct shapes on X1/P1/A1 firmware:
 
-- **No AMS slot requested** (plain external-spool print): `use_ams: false`, `ams_mapping: ""` (empty string, not an array). Sending a padded array here, even one filled entirely with `-1`, makes the firmware attempt an AMS mapping-table lookup that fails with HMS `07FF-8012` / `0700-8012` ("failed to get AMS mapping table"), pausing the print at the heatbed stage.
-- **AMS slot(s) requested**: `use_ams: true`, `ams_mapping` is a fixed five-element array, **right-aligned**: real slot values fill from the end of the array, unused leading positions are padded with `-1` (e.g. one filament at slot 2: `[-1, -1, -1, -1, 2]`).
+- **No AMS slot requested** (plain external-spool print): `use_ams: false`, `ams_mapping: ""` (empty string, not an array). Sending a padded array here, even one filled entirely with `-1`, makes the firmware attempt an AMS mapping-table lookup that fails with HMS `07FF-8012` / `0700-8012` ("failed to get AMS mapping table"), pausing the print at the heatbed stage. Confirmed against real X1C hardware.
+- **AMS slot(s) requested**: `use_ams: true`, `ams_mapping` is a **project-length array**: one entry per filament used in the sliced file (array position is the filament's index in the project), value is the destination AMS tray id, no padding (one filament at slot 2: `[2]`; three filaments: `[0, 3, 6]`).
+
+The project-length shape is confirmed against Bambu Studio's own open-source client (`src/slic3r/GUI/SelectMachine.cpp`), which sizes the array to `filament_presets.size()` rather than any fixed length. An earlier version of this section, based on a community wiki page (OpenBambuAPI's `mqtt.md`) whose own "Key Rules" table contradicted its own explanation of the array's indexing, described a fixed five-element array right-aligned with `-1` padding. That shape reproduced the exact original HMS 07FF-8012 symptom on real X1C hardware in a different form: bed and nozzle both reached target temperature but the printer hung reporting `waiting_for_heatbed_temperature` (`stg_cur` 54) instead of proceeding, with no HMS code raised until the printer's own timeout logic caught up. Treat single-source community wiki pages as a starting point to verify against the official client or a widely-deployed reference implementation, not as ground truth on their own, especially where the page contradicts itself.
 
 `server/drivers/bambu.js` `buildAmsPayload()` implements both shapes for non-H2 (X1/P1/A1) printers. H2-family firmware is unaffected: it always sends `use_ams: true` with a project-length `ams_mapping` plus the structured `ams_mapping2`.
+
+### Bambu `project_file` sliced plate detection
+
+A `.3mf` from a multi-plate Bambu Studio project can carry thumbnails and configs for many plates but only contains a `Metadata/plate_N.gcode` entry for the plate that was actually sliced, and `N` is not necessarily `1`. The `project_file` MQTT command's `param` field must point at whichever `plate_N.gcode` entry exists in the archive: a mismatched or nonexistent path leaves the printer unable to parse the file (HMS `0500-4003`, "unable to parse the file, please resend your print job"), which looks like a generic file/upload problem but is distinct from an actual FTPS upload failure and from the AMS-mapping-table failure above.
+
+`server/drivers/bambu.js` `findSlicedPlatePath()` reads the `.3mf`'s ZIP central directory (no decompression needed, just filenames) to find the real `Metadata/plate_N.gcode` entry before upload, and `uploadAndPrint()` uses that instead of a hardcoded `Metadata/plate_1.gcode`. A file with zero or more than one sliced plate throws a clear error before any FTP/MQTT activity, since the driver has no way to know which plate an operator intends in that case, the same way non-`.3mf` uploads are rejected up front.
 
 ---
 
