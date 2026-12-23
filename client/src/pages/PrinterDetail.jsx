@@ -185,7 +185,7 @@ export default function PrinterDetail() {
   function startEditDetails() {
     setDetailsDraft({
       ip: printer.ip || '',
-      api_key: printer.api_key || '',
+      api_key: '',
       serial_number: printer.serial_number || '',
       group_name: printer.group_name || '',
       model: printer.model || '',
@@ -213,7 +213,7 @@ export default function PrinterDetail() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ip,
-          api_key: detailsDraft.api_key.trim(),
+          ...(detailsDraft.api_key.trim() ? { api_key: detailsDraft.api_key.trim() } : {}),
           serial_number: detailsDraft.serial_number.trim(),
           group_name: detailsDraft.group_name.trim() || null,
           model: detailsDraft.model,
@@ -356,6 +356,9 @@ export default function PrinterDetail() {
                 <label style={detailLabelStyle}>
                   API Key
                   <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={printer.has_api_key ? 'Saved (leave blank to keep)' : 'Not set'}
                     value={detailsDraft.api_key}
                     onChange={e => setDetailsDraft(d => ({ ...d, api_key: e.target.value }))}
                     disabled={savingDetails}

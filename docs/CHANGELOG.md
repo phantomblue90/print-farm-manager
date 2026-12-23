@@ -2,6 +2,22 @@
 
 ---
 
+## 2026-12-23: Printer API keys no longer sent to the browser
+
+A security review of the homelab found that `GET /api/printers`, `GET /api/printers/:id` and every other route that returns printer rows sent each printer's `api_key` (PrusaLink key, Bambu access code) in plain JSON. Anyone who could open the web UI could read every printer's credentials from the network tab.
+
+### Changes
+- `server/redact-secrets.js`: new middleware that removes `api_key` from every JSON response and adds `has_api_key`. Exempt: the backup export (restore needs the keys) and the CSV import echo.
+- `server/index.js`: mounts the middleware before all API routes.
+- `server/routes/printers.js`: `PUT /api/printers/:id` treats a blank or missing `api_key` as "keep the stored key".
+- `client/src/pages/PrinterDetail.jsx`: the edit form starts with an empty password field ("Saved (leave blank to keep)") and sends `api_key` only when a new one is typed.
+- `server/tests/redact-secrets.test.js`: 11 tests covering list, detail, create, other routes, the backup exemption and blank-key updates.
+- `docs/api.md`: documents `has_api_key`, the exemptions and the blank-key rule.
+
+Hardware status: no driver change. Checked on the live farm after deploy (keys absent from the API, X1C still connected).
+
+---
+
 ## 2026-11-01: Bambu MQTT reconnect storm
 
 Bambu_X1C_01 logged `[bambu] … reconnecting…` every ~8s for days (hundreds of Loki lines) because mqtt.js retried on a fixed 5s period, `getStatus()` flipped OFFLINE on every reconnect, and MQTT errors were DEBUG-only. The web UI stayed up; the printer flapped.
